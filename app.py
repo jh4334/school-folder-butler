@@ -1,12 +1,23 @@
 from __future__ import annotations
 
-from datetime import datetime
 from pathlib import Path
+from uuid import uuid4
 
 import pandas as pd
 import streamlit as st
 
-from organizer import apply_move_plans, build_move_plans, plans_to_rows, write_undo_log
+from organizer import (
+    DEFAULT_OUTPUT_FOLDER,
+    MovePlan,
+    PlanError,
+    RecoveryItem,
+    apply_move_plans,
+    build_move_plans,
+    list_recoveries,
+    plans_to_rows,
+    preview_recovery,
+    undo_moves,
+)
 
 st.set_page_config(
     page_title="School Folder Butler",
@@ -60,76 +71,195 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
+
+def clear_preview() -> None:
+    for key in ("plans", "runs", "recovery", "selected_run"):
+        st.session_state.pop(key, None)
+    st.session_state["review_id"] = uuid4().hex
+
+
+def show_error(exc: Exception) -> None:
+    if isinstance(exc, PlanError):
+        st.error(str(exc))
+    elif isinstance(exc, FileNotFoundError):
+        st.error("폴더나 파일을 찾을 수 없습니다. 경로를 확인하고 다시 스캔하세요.")
+    else:
+        st.error("폴더에 접근할 수 없습니다. 경로, 파일 사용 여부와 권한을 확인하세요.")
+
+
+def show_details(plans: list[MovePlan], key: str) -> None:
+    if st.checkbox("이 화면에서만 파일명과 상대 경로 보기", key=key):
+        st.caption(
+            "파일명에 개인정보가 있을 수 있습니다. 화면 공유와 캡처에 주의하세요."
+        )
+        for index, plan in enumerate(plans, 1):
+            target = plan.destination.relative_to(plan.source.parent)
+            st.text(
+                f"{index}. {plan.source.name} → {'원래 위치 유지' if plan.duplicate else target}"
+            )
+
+
 with st.sidebar:
     st.header("실행 설정")
     folder_text = st.text_input(
         "정리할 폴더 경로",
-        value=str(Path.home() / "Downloads"),
-        help="예: /home/user/Downloads 또는 /mnt/c/Users/사용자명/Downloads",
+        placeholder="예) ~/Downloads",
+        help="앱을 실행한 컴퓨터의 폴더입니다. 처음에는 가상 파일만 있는 연습 폴더를 사용하세요.",
+        type="password",
+        on_change=clear_preview,
     )
-    output_folder = st.text_input("정리 결과 폴더명", value="정리완료")
-    st.caption("먼저 미리보기만 만들고, 확인 후 실제 이동합니다.")
+    output_folder = st.text_input(
+        "정리 결과 폴더명", value=DEFAULT_OUTPUT_FOLDER, on_change=clear_preview
+    )
+    st.caption("결과 폴더는 정리할 폴더 바로 아래에 만듭니다.")
 
-folder = Path(folder_text).expanduser()
+folder = Path(folder_text)
+ready = bool(folder_text.strip() and output_folder.strip())
 
 st.markdown(
-    "<div class='privacy'>🔒 모든 처리는 내 컴퓨터 안에서만 실행됩니다. 파일 내용은 업로드되지 않고, 파일명 기준으로만 분류합니다.</div>",
+    "<div class='privacy'>🔒 내 PC에서만 실행하세요. 분류에는 파일명을 사용하고, 중복과 변경을 확인하기 위해 파일 내용을 로컬에서 읽습니다. 미리보기에서는 파일을 이동하거나 폴더를 만들지 않습니다.</div>",
     unsafe_allow_html=True,
 )
-
-col1, col2 = st.columns([1, 1])
-with col1:
-    scan_clicked = st.button("🔎 폴더 스캔 / 정리안 미리보기", type="primary", use_container_width=True)
-with col2:
-    st.link_button("GitHub에서 보기", "https://github.com/jh4334/school-folder-butler", use_container_width=True)
-
-if scan_clicked:
+col1, col2 = st.columns(2)
+scan = col1.button(
+    "🔎 폴더 스캔 / 정리안 미리보기",
+    type="primary",
+    disabled=not ready,
+    use_container_width=True,
+)
+history = col2.button(
+    "↩️ 이전 정리 / 중단된 작업 찾기", disabled=not ready, use_container_width=True
+)
+if scan or history:
+    clear_preview()
     try:
-        st.session_state["plans"] = build_move_plans(folder, output_folder=output_folder)
-        st.session_state["last_error"] = ""
-    except Exception as exc:  # UI boundary: show friendly message
-        st.session_state["plans"] = []
-        st.session_state["last_error"] = str(exc)
+        if scan:
+            st.session_state["plans"] = build_move_plans(folder, output_folder)
+        else:
+            st.session_state["runs"] = list_recoveries(folder, output_folder)
+    except (OSError, ValueError, RuntimeError) as exc:
+        show_error(exc)
 
-if st.session_state.get("last_error"):
-    st.error(st.session_state["last_error"])
-
-plans = st.session_state.get("plans", [])
-rows = plans_to_rows(plans)
-
-a, b, c = st.columns(3)
-with a:
-    st.markdown(f"<div class='metric-card'><div class='label'>스캔 파일</div><div class='value'>{len(rows)}</div></div>", unsafe_allow_html=True)
-with b:
-    st.markdown(f"<div class='metric-card'><div class='label'>분류 유형</div><div class='value'>{len(set(r['분류'] for r in rows)) if rows else 0}</div></div>", unsafe_allow_html=True)
-with c:
-    no_date = sum(1 for r in rows if r["날짜"] == "날짜없음")
-    st.markdown(f"<div class='metric-card'><div class='label'>날짜 미확인</div><div class='value'>{no_date}</div></div>", unsafe_allow_html=True)
-
-st.subheader("정리안 미리보기")
-if rows:
-    df = pd.DataFrame(rows)
+review_id = st.session_state.get("review_id", "")
+plans: list[MovePlan] = st.session_state.get("plans", [])
+if plans:
+    st.subheader("정리안 미리보기")
+    duplicates = sum(bool(plan.duplicate) for plan in plans)
+    count = len(plans) - duplicates
+    a, b, c = st.columns(3)
+    a.metric("이동 예정", f"{count}건")
+    b.metric("중복 · 원래 위치 유지", f"{duplicates}건")
+    c.metric(
+        "동명 · 이름 변경", f"{sum(p.renamed and not p.duplicate for p in plans)}건"
+    )
+    df = pd.DataFrame(plans_to_rows(plans))
     st.dataframe(df, use_container_width=True, hide_index=True)
-
-    csv_bytes = df.to_csv(index=False).encode("utf-8-sig")
+    show_details(plans, "details-" + review_id)
     st.download_button(
-        "📥 정리안 CSV 다운로드",
-        data=csv_bytes,
+        "📥 파일명·경로 없는 정리안 CSV",
+        data=df.to_csv(index=False).encode("utf-8-sig"),
         file_name="school-folder-butler-preview.csv",
         mime="text/csv",
     )
-
-    st.warning("아래 버튼을 누르면 실제 파일이 이동됩니다. 이동 전 표의 '이동 후' 위치를 확인하세요.")
-    confirm = st.checkbox("확인했습니다. 실제 파일을 이동합니다.")
-    if st.button("✅ 실제 정리 실행", disabled=not confirm, use_container_width=True):
-        applied = apply_move_plans(plans)
-        log_path = folder / output_folder / f"undo-log-{datetime.now().strftime('%Y%m%d-%H%M%S')}.csv"
-        write_undo_log(applied, log_path)
-        st.success(f"정리 완료! 되돌림 참고 로그: {log_path}")
-        st.session_state["plans"] = []
+    st.caption("CSV에는 분류, 날짜와 분류 근거가 포함됩니다. 공유 전에 확인하세요.")
+    if count:
+        st.warning(
+            "실행하면 결과 폴더 안에 파일명과 상대 경로가 담긴 복구 기록이 남습니다. 외부에 공유하지 마세요."
+        )
+        confirm = st.checkbox(
+            f"정리안을 확인했습니다. {count}건을 이동합니다.",
+            key="confirm-" + review_id,
+        )
+        if st.button(
+            "✅ 실제 정리 실행", disabled=not confirm, use_container_width=True
+        ):
+            clear_preview()
+            try:
+                applied = apply_move_plans(plans)
+                st.success(
+                    f"{len(applied)}건 이동 완료 · 중복 {duplicates}건은 원래 위치에 남겼습니다."
+                )
+            except (OSError, ValueError, RuntimeError) as exc:
+                show_error(exc)
+            st.info(
+                "상단의 ‘이전 정리 / 중단된 작업 찾기’에서 복구 기록을 확인할 수 있습니다."
+            )
+    else:
+        st.info("모든 파일이 중복되어 이동할 파일이 없습니다.")
+elif "plans" in st.session_state:
+    st.info(
+        "정리할 일반 파일이 없습니다. 하위 폴더, 숨김 파일과 바로가기는 제외합니다."
+    )
+elif "runs" in st.session_state:
+    st.subheader("되돌리기")
+    runs: list[str] = st.session_state["runs"]
+    if not runs:
+        st.info(
+            "현재 폴더에 되돌릴 작업이 없습니다. 예전 버전의 참고용 CSV는 자동 복구할 수 없습니다."
+        )
+    else:
+        selected = st.selectbox(
+            "작업 선택 (날짜-시각-기록 번호)",
+            runs,
+            format_func=lambda name: name.removeprefix(".butler-"),
+        )
+        if st.button("복구 미리보기"):
+            st.session_state.pop("recovery", None)
+            try:
+                st.session_state["recovery"] = preview_recovery(
+                    folder, output_folder, selected
+                )
+                st.session_state["selected_run"] = selected
+                st.session_state["review_id"] = uuid4().hex
+            except (OSError, ValueError, RuntimeError) as exc:
+                show_error(exc)
+        if selected == st.session_state.get("selected_run") and st.session_state.get(
+            "recovery"
+        ):
+            items: list[RecoveryItem] = st.session_state["recovery"]
+            recovery_id = st.session_state["review_id"]
+            st.dataframe(
+                [
+                    {"번호": i, "분류": item.plan.category, "상태": item.status}
+                    for i, item in enumerate(items, 1)
+                ],
+                hide_index=True,
+                use_container_width=True,
+            )
+            show_details(
+                [item.plan for item in items], "recovery-details-" + recovery_id
+            )
+            st.caption(
+                "변경·누락·충돌 항목은 그대로 두고 다른 항목부터 복구합니다. 문제를 확인한 뒤 다시 시도할 수 있습니다."
+            )
+            consent = st.checkbox(
+                "확인했습니다. 가능한 항목을 원래 위치로 되돌립니다.",
+                key="undo-" + recovery_id,
+            )
+            if st.button(
+                "되돌리기 실행", disabled=not consent, use_container_width=True
+            ):
+                clear_preview()
+                try:
+                    results = undo_moves(folder, output_folder, selected)
+                    restored = sum(r.status == "복구 완료" for r in results)
+                    unchanged = sum(
+                        r.status == "이미 원래 위치에 있음" for r in results
+                    )
+                    pending = len(results) - restored - unchanged
+                    st.success(
+                        f"{restored}건 복구 완료 · 이미 원래 위치에 있는 파일 {unchanged}건"
+                    )
+                    if pending:
+                        st.warning(
+                            f"{pending}건 보류 · 이전 작업을 다시 찾아 상태를 확인하세요."
+                        )
+                except (OSError, ValueError, RuntimeError) as exc:
+                    show_error(exc)
 else:
-    st.info("왼쪽에서 폴더 경로를 확인한 뒤 '폴더 스캔 / 정리안 미리보기'를 누르세요.")
+    st.info("왼쪽에서 폴더 경로를 입력하고 미리보기 또는 이전 작업 찾기를 선택하세요.")
 
+st.link_button("GitHub에서 보기", "https://github.com/jh4334/school-folder-butler")
 with st.expander("분류 기준"):
     st.markdown(
         """
