@@ -121,7 +121,7 @@ scan = col1.button(
     disabled=not ready,
 )
 history = col2.button("↩️ 이전 정리 / 중단된 작업 찾기", disabled=not ready)
-if scan or history:
+if ready and (scan or history):
     clear_preview()
     try:
         if scan:
