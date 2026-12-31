@@ -5,8 +5,10 @@ import hashlib
 import os
 import re
 import stat
+import sys
 import unicodedata
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path, PureWindowsPath
@@ -353,9 +355,36 @@ def _move(source: Path, destination: Path, stamp: FileStamp) -> None:
     if fingerprint(source) != stamp:
         raise PlanError("파일이 변경되었습니다.")
     os.link(source, destination, follow_symlinks=False)
-    if fingerprint(destination) != stamp or not source.samefile(destination):
+    if fingerprint(destination) != stamp or not os.path.samestat(
+        source.lstat(), destination.lstat()
+    ):
         raise PlanError("이동 도중 파일이 변경되었습니다.")
     source.unlink()
+
+
+@contextmanager
+def _exclusive_run(log_path: Path) -> Iterator[None]:
+    """Serialize changes across Streamlit tabs/processes. Closing releases the lock."""
+    info = log_path.lstat()
+    if _is_link(info) or not stat.S_ISREG(info.st_mode):
+        raise PlanError("복구 기록이 일반 파일이 아닙니다.")
+    with log_path.open("r+b") as stream:
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+
+                # Lock a byte beyond the manifest so it remains readable.
+                stream.seek(0, os.SEEK_END)
+                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise PlanError(
+                "다른 작업이 진행 중이거나 복구 기록을 잠글 수 없습니다."
+            ) from exc
+        yield
 
 
 def apply_move_plans(
@@ -370,7 +399,20 @@ def apply_move_plans(
     run = output / f".butler-{datetime.now():%Y%m%d-%H%M%S}-{uuid4().hex[:12]}"
     run.mkdir(mode=0o700)
     log_path = write_undo_log(moves, run / "undo.csv")
+    with _exclusive_run(log_path):
+        _execute_moves(root, log_path, moves)
+    return moves
+
+
+def _execute_moves(root: Path, log_path: Path, moves: list[MovePlan]) -> None:
+    run = log_path.parent
     checksum = fingerprint(log_path).sha256
+    with open(
+        run / "checksum", "x", encoding="ascii", opener=_exclusive_file
+    ) as stream:
+        stream.write(checksum)
+        stream.flush()
+        os.fsync(stream.fileno())
     for index, plan in enumerate(moves):
         try:
             checked_directory(
@@ -380,14 +422,12 @@ def apply_move_plans(
             with open(
                 run / f"pending-{index}", "x", encoding="ascii", opener=_exclusive_file
             ) as marker:
-                marker.write(checksum)
-                marker.flush()
+                # Empty markers cannot be torn halfway through a write.
                 os.fsync(marker.fileno())
             assert plan.stamp is not None
             _move(plan.source, plan.destination, plan.stamp)
         except (OSError, PlanError) as exc:
             raise MoveInterrupted(index, log_path) from exc
-    return moves
 
 
 def list_recoveries(
@@ -465,16 +505,25 @@ def _recovery_status(plan: MovePlan) -> str:
         return "경로 또는 파일 확인 필요"
 
 
+def _run_directory(folder: Path, output_folder: str, run_name: str) -> Path:
+    if not _RUN.fullmatch(run_name):
+        raise PlanError("복구 기록 이름이 잘못되었습니다.")
+    return checked_directory(checked_folder(folder), output_folder, run_name)
+
+
 def preview_recovery(
     folder: Path, output_folder: str, run_name: str
 ) -> list[RecoveryItem]:
-    if not _RUN.fullmatch(run_name):
-        raise PlanError("복구 기록 이름이 잘못되었습니다.")
-    root = checked_folder(folder)
-    run = checked_directory(root, output_folder, run_name)
+    run = _run_directory(folder, output_folder, run_name)
+    root = run.parent.parent
     log = run / "undo.csv"
-    checksum = fingerprint(log).sha256
+    checksum = run / "checksum"
     try:
+        if (
+            fingerprint(checksum).size != 64
+            or checksum.read_text(encoding="ascii") != fingerprint(log).sha256
+        ):
+            raise ValueError
         with log.open(encoding="utf-8-sig", newline="") as stream:
             reader = csv.reader(stream, strict=True)
             if tuple(next(reader, [])) != _FIELDS:
@@ -492,8 +541,7 @@ def preview_recovery(
             if (
                 marker.name != f"pending-{index}"
                 or not 0 <= index < len(moves)
-                or fingerprint(marker).size != 64
-                or marker.read_text(encoding="ascii") != checksum
+                or fingerprint(marker).size != 0
             ):
                 raise ValueError
             plan = moves[index]
@@ -505,9 +553,30 @@ def preview_recovery(
         ) from exc
 
 
-def undo_moves(folder: Path, output_folder: str, run_name: str) -> list[RecoveryItem]:
+def undo_moves(
+    folder: Path,
+    output_folder: str,
+    run_name: str,
+    *,
+    reviewed: list[RecoveryItem] | None = None,
+) -> list[RecoveryItem]:
     """Restore independently, retaining unresolved markers for a safe retry."""
-    items = preview_recovery(folder, output_folder, run_name)
+    run = _run_directory(folder, output_folder, run_name)
+    with _exclusive_run(run / "undo.csv"):
+        items = preview_recovery(folder, output_folder, run_name)
+        if reviewed is not None and (
+            items != reviewed
+            or any(a.plan.stamp != b.plan.stamp for a, b in zip(items, reviewed))
+        ):
+            raise PlanError(
+                "복구 대상이 바뀌었습니다. 복구 미리보기를 다시 확인하세요."
+            )
+        return _restore_items(items, output_folder, run_name)
+
+
+def _restore_items(
+    items: list[RecoveryItem], output_folder: str, run_name: str
+) -> list[RecoveryItem]:
     results = []
     for item in items:
         plan = item.plan
@@ -518,7 +587,7 @@ def undo_moves(folder: Path, output_folder: str, run_name: str) -> list[Recovery
                 _move(plan.destination, plan.source, plan.stamp)
             elif status == "중단된 연결 정리":
                 # A crash between link and unlink left both names for one inode.
-                if not plan.source.samefile(plan.destination):
+                if not os.path.samestat(plan.source.lstat(), plan.destination.lstat()):
                     raise PlanError("연결이 변경되었습니다.")
                 plan.destination.unlink()
             elif status != "이미 원래 위치에 있음":

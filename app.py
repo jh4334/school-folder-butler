@@ -40,15 +40,6 @@ st.markdown(
     }
     .hero h1 { margin: 0; font-size: 2.25rem; color: white; }
     .hero p { margin: 10px 0 0 0; font-size: 1.05rem; opacity: .95; }
-    .metric-card {
-        background: white;
-        border: 1px solid #e5e7eb;
-        border-radius: 18px;
-        padding: 18px;
-        box-shadow: 0 10px 24px rgba(15,23,42,.06);
-    }
-    .metric-card .label { color: #64748b; font-size: .9rem; }
-    .metric-card .value { color: #0f172a; font-size: 1.8rem; font-weight: 800; }
     .privacy {
         background: #ecfdf5;
         color: #065f46;
@@ -87,16 +78,19 @@ def show_error(exc: Exception) -> None:
         st.error("폴더에 접근할 수 없습니다. 경로, 파일 사용 여부와 권한을 확인하세요.")
 
 
-def show_details(plans: list[MovePlan], key: str) -> None:
+def show_details(plans: list[MovePlan], key: str, *, restoring: bool = False) -> None:
     if st.checkbox("이 화면에서만 파일명과 상대 경로 보기", key=key):
         st.caption(
             "파일명에 개인정보가 있을 수 있습니다. 화면 공유와 캡처에 주의하세요."
         )
         for index, plan in enumerate(plans, 1):
             target = plan.destination.relative_to(plan.source.parent)
-            st.text(
-                f"{index}. {plan.source.name} → {'원래 위치 유지' if plan.duplicate else target}"
-            )
+            if restoring:
+                st.text(f"{index}. {target} → {plan.source.name}")
+            else:
+                st.text(
+                    f"{index}. {plan.source.name} → {'원래 위치 유지' if plan.duplicate else target}"
+                )
 
 
 with st.sidebar:
@@ -125,11 +119,8 @@ scan = col1.button(
     "🔎 폴더 스캔 / 정리안 미리보기",
     type="primary",
     disabled=not ready,
-    use_container_width=True,
 )
-history = col2.button(
-    "↩️ 이전 정리 / 중단된 작업 찾기", disabled=not ready, use_container_width=True
-)
+history = col2.button("↩️ 이전 정리 / 중단된 작업 찾기", disabled=not ready)
 if scan or history:
     clear_preview()
     try:
@@ -153,7 +144,7 @@ if plans:
         "동명 · 이름 변경", f"{sum(p.renamed and not p.duplicate for p in plans)}건"
     )
     df = pd.DataFrame(plans_to_rows(plans))
-    st.dataframe(df, use_container_width=True, hide_index=True)
+    st.dataframe(df, hide_index=True)
     show_details(plans, "details-" + review_id)
     st.download_button(
         "📥 파일명·경로 없는 정리안 CSV",
@@ -170,9 +161,7 @@ if plans:
             f"정리안을 확인했습니다. {count}건을 이동합니다.",
             key="confirm-" + review_id,
         )
-        if st.button(
-            "✅ 실제 정리 실행", disabled=not confirm, use_container_width=True
-        ):
+        if st.button("✅ 실제 정리 실행", disabled=not confirm) and confirm:
             clear_preview()
             try:
                 applied = apply_move_plans(plans)
@@ -224,10 +213,11 @@ elif "runs" in st.session_state:
                     for i, item in enumerate(items, 1)
                 ],
                 hide_index=True,
-                use_container_width=True,
             )
             show_details(
-                [item.plan for item in items], "recovery-details-" + recovery_id
+                [item.plan for item in items],
+                "recovery-details-" + recovery_id,
+                restoring=True,
             )
             st.caption(
                 "변경·누락·충돌 항목은 그대로 두고 다른 항목부터 복구합니다. 문제를 확인한 뒤 다시 시도할 수 있습니다."
@@ -236,12 +226,12 @@ elif "runs" in st.session_state:
                 "확인했습니다. 가능한 항목을 원래 위치로 되돌립니다.",
                 key="undo-" + recovery_id,
             )
-            if st.button(
-                "되돌리기 실행", disabled=not consent, use_container_width=True
-            ):
+            if st.button("되돌리기 실행", disabled=not consent) and consent:
                 clear_preview()
                 try:
-                    results = undo_moves(folder, output_folder, selected)
+                    results = undo_moves(
+                        folder, output_folder, selected, reviewed=items
+                    )
                     restored = sum(r.status == "복구 완료" for r in results)
                     unchanged = sum(
                         r.status == "이미 원래 위치에 있음" for r in results
