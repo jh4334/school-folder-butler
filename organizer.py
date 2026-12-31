@@ -14,6 +14,8 @@ from datetime import datetime
 from pathlib import Path, PureWindowsPath
 from uuid import uuid4
 
+from date_rules import recognize_date
+
 
 @dataclass(frozen=True)
 class CategoryRule:
@@ -62,43 +64,42 @@ CATEGORY_RULES: tuple[CategoryRule, ...] = (
     CategoryRule("06_학생_생활", ("학생", "상담", "생활", "출결", "학적", "보건")),
 )
 
-DATE_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(
-        r"(?P<y>20\d{2})[-_. ]?(?P<m>1[0-2]|0?[1-9])[-_. ]?(?P<d>3[01]|[12]\d|0?[1-9])"
-    ),
+# Frozen rules for validating journals written before version 2. A previous
+# move may have used a truncated day or a date that is invalid on the calendar.
+_LEGACY_DATE = re.compile(
+    r"(?P<y>20\d{2})[-_. ]?(?P<m>1[0-2]|0?[1-9])[-_. ]?(?P<d>3[01]|[12]\d|0?[1-9])"
 )
 
 IGNORED_NAMES = {".DS_Store", "Thumbs.db", "desktop.ini"}
 
 
 def categorize_file(filename: str) -> str:
-    lowered = filename.lower()
-    for rule in CATEGORY_RULES:
-        for keyword in rule.keywords:
-            if keyword.lower() in lowered:
-                return rule.folder
-    return "99_기타"
+    return _category(unicodedata.normalize("NFC", filename))[0]
 
 
 def category_reason(filename: str) -> str:
+    return _category(unicodedata.normalize("NFC", filename))[1]
+
+
+def _category(filename: str) -> tuple[str, str]:
     lowered = filename.lower()
     for rule in CATEGORY_RULES:
         for keyword in rule.keywords:
             if keyword.lower() in lowered:
-                return f"키워드: {keyword}"
-    return "일치 키워드 없음"
+                return rule.folder, f"키워드: {keyword}"
+    return "99_기타", "일치 키워드 없음"
 
 
 def extract_date_token(filename: str) -> str:
-    for pattern in DATE_PATTERNS:
-        match = pattern.search(filename)
-        if not match:
-            continue
-        year = int(match.group("y"))
-        month = int(match.group("m"))
-        day = int(match.group("d"))
-        return f"{year:04d}-{month:02d}-{day:02d}"
-    return "날짜없음"
+    return recognize_date(filename).token
+
+
+def _legacy_date_token(filename: str) -> str:
+    match = _LEGACY_DATE.search(filename)
+    if not match:
+        return "날짜없음"
+    year, month, day = map(int, match.groups())
+    return f"{year:04d}-{month:02d}-{day:02d}"
 
 
 def check_component(name: str) -> None:
@@ -210,7 +211,10 @@ def _existing_hashes(output: Path, sizes: set[int]) -> set[str]:
         if not directory.exists():
             continue
         for date in directory.iterdir():
-            if not re.fullmatch(r"날짜없음|20\d\d-\d\d-\d\d", date.name):
+            if not re.fullmatch(
+                r"날짜없음|(?:19|20)\d{2}-\d{2}-\d{2}",
+                unicodedata.normalize("NFC", date.name),
+            ):
                 continue
             checked_directory(directory, date.name)
             for path in iter_candidate_files(date):
@@ -223,6 +227,10 @@ def build_move_plans(
     folder: Path, output_folder: str = DEFAULT_OUTPUT_FOLDER
 ) -> list[MovePlan]:
     root = checked_folder(folder)
+    # Reject non-portable *new* output names. Existing local journals can
+    # still be recovered under the path rules in effect when they were made.
+    if re.search(r'[<>"|?*\x00-\x1f]', output_folder):
+        raise PlanError("결과 폴더명에 사용할 수 없는 문자가 있습니다.")
     output = checked_directory(root, output_folder)
     sources = list(iter_candidate_files(root))
     existing = _existing_hashes(output, {p.stat().st_size for p in sources})
@@ -231,7 +239,7 @@ def build_move_plans(
     plans: list[MovePlan] = []
     for index, source in enumerate(sources, start=1):
         stamp = fingerprint(source)
-        category = categorize_file(source.name)
+        category, reason = _category(unicodedata.normalize("NFC", source.name))
         date_token = extract_date_token(source.name)
         target = checked_directory(root, output_folder, category, date_token)
         destination = make_unique_destination(target / source.name, reserved)
@@ -249,7 +257,7 @@ def build_move_plans(
                 destination,
                 category,
                 date_token,
-                category_reason(source.name),
+                reason,
                 output_folder,
                 duplicate,
                 stamp,
@@ -273,24 +281,29 @@ def validate_move_plans(plans: Iterable[MovePlan]) -> list[MovePlan]:
 
 def plans_to_rows(plans: Iterable[MovePlan]) -> list[dict[str, str]]:
     """Only controlled labels and sequence numbers go to downloadable reports."""
-    return [
-        {
-            "번호": str(index),
-            "분류": plan.category,
-            "날짜": plan.date_token,
-            "처리": "유지" if plan.duplicate else "이동",
-            "확인 사항": plan.duplicate
-            or ("동명 파일 · 이름 변경" if plan.renamed else ""),
-            "근거": plan.reason,
-        }
-        for index, plan in enumerate(plans, start=1)
-    ]
+    rows = []
+    for index, plan in enumerate(plans, start=1):
+        decision = recognize_date(plan.source.name)
+        rows.append(
+            {
+                "번호": str(index),
+                "분류": plan.category,
+                "날짜": plan.date_token,
+                "날짜 확신도": decision.confidence,
+                "날짜 근거": decision.evidence,
+                "처리": "유지" if plan.duplicate else "이동",
+                "확인 사항": plan.duplicate
+                or ("동명 파일 · 이름 변경" if plan.renamed else ""),
+                "근거": plan.reason,
+            }
+        )
+    return rows
 
 
 # A private run directory contains an immutable manifest and one pending marker
 # per attempted file. Markers survive interruption between link and unlink.
 _RUN = re.compile(r"\.butler-\d{8}-\d{6}-[0-9a-f]{12}")
-_FIELDS = (
+_LEGACY_FIELDS = (
     "source",
     "destination",
     "category",
@@ -302,6 +315,7 @@ _FIELDS = (
     "mtime_ns",
     "sha256",
 )
+_FIELDS = (*_LEGACY_FIELDS, "rules_version")
 
 
 class MoveInterrupted(PlanError):
@@ -343,6 +357,7 @@ def write_undo_log(plans: Iterable[MovePlan], log_path: Path) -> Path:
                     stamp.size,
                     stamp.mtime_ns,
                     stamp.sha256,
+                    "2",
                 )
             )
         stream.flush()
@@ -426,7 +441,7 @@ def _execute_moves(root: Path, log_path: Path, moves: list[MovePlan]) -> None:
                 os.fsync(marker.fileno())
             assert plan.stamp is not None
             _move(plan.source, plan.destination, plan.stamp)
-        except (OSError, PlanError) as exc:
+        except (OSError, PlanError, NotImplementedError) as exc:
             raise MoveInterrupted(index, log_path) from exc
 
 
@@ -445,13 +460,21 @@ def list_recoveries(
     return sorted(runs, reverse=True)
 
 
-def _parse_row(root: Path, output: str, row: list[str]) -> MovePlan:
+def _parse_row(root: Path, output: str, row: list[str], *, legacy: bool) -> MovePlan:
+    if not legacy:
+        if len(row) != len(_FIELDS) or row[-1] != "2":
+            raise ValueError
+        row = row[:-1]
     src, dest, category, date, reason, device, inode, size, mtime, digest = row
     name = src.removeprefix("./")
     target_name = dest.rsplit("/", 1)[-1]
     check_component(name)
     check_component(target_name)
     source = root / name
+    expected_category, expected_reason = _category(
+        name if legacy else unicodedata.normalize("NFC", name)
+    )
+    expected_date = _legacy_date_token(name) if legacy else extract_date_token(name)
     # Reconstruct the exact managed path, never act on a path supplied by CSV.
     expected = f"./{output}/{category}/{date}/{target_name}"
     suffix = re.escape(source.suffix)
@@ -463,9 +486,9 @@ def _parse_row(root: Path, output: str, row: list[str]) -> MovePlan:
         or name in IGNORED_NAMES
         or src != f"./{name}"
         or dest != expected
-        or category != categorize_file(name)
-        or date != extract_date_token(name)
-        or reason != category_reason(name)
+        or category != expected_category
+        or date != expected_date
+        or reason != expected_reason
         or (name != target_name and not renamed)
         or not re.fullmatch("[0-9a-f]{64}", digest)
     ):
@@ -526,9 +549,13 @@ def preview_recovery(
             raise ValueError
         with log.open(encoding="utf-8-sig", newline="") as stream:
             reader = csv.reader(stream, strict=True)
-            if tuple(next(reader, [])) != _FIELDS:
+            fields = tuple(next(reader, []))
+            if fields not in (_LEGACY_FIELDS, _FIELDS):
                 raise ValueError
-            moves = [_parse_row(root, output_folder, row) for row in reader]
+            moves = [
+                _parse_row(root, output_folder, row, legacy=fields == _LEGACY_FIELDS)
+                for row in reader
+            ]
         if (
             not moves
             or len({p.source for p in moves}) != len(moves)
@@ -596,7 +623,7 @@ def _restore_items(
             run = checked_directory(plan.source.parent, output_folder, run_name)
             (run / f"pending-{item.index}").unlink()
             status = "복구 완료" if status != "이미 원래 위치에 있음" else status
-        except (OSError, PlanError):
+        except (OSError, PlanError, NotImplementedError):
             status = "복구 중단 · 다시 확인 필요"
         results.append(RecoveryItem(item.index, plan, status))
     return results

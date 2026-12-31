@@ -6,6 +6,7 @@ from uuid import uuid4
 import pandas as pd
 import streamlit as st
 
+from date_rules import NO_DATE
 from organizer import (
     DEFAULT_OUTPUT_FOLDER,
     MovePlan,
@@ -31,7 +32,7 @@ st.markdown(
     .stApp { background: #f7f9fc; color: #111827; }
     [data-testid="stSidebar"] { background: #ffffff; border-right: 1px solid #e5e7eb; }
     .hero {
-        background: linear-gradient(135deg, #3182f6, #5eead4);
+        background: linear-gradient(135deg, #164482, #00645e);
         padding: 28px 32px;
         border-radius: 24px;
         color: white;
@@ -40,6 +41,10 @@ st.markdown(
     }
     .hero h1 { margin: 0; font-size: 2.25rem; color: white; }
     .hero p { margin: 10px 0 0 0; font-size: 1.05rem; opacity: .95; }
+    @media (max-width: 640px) {
+        .hero { padding: 18px; border-radius: 16px; }
+        .hero h1 { font-size: 1.55rem; overflow-wrap: anywhere; }
+    }
     .privacy {
         background: #ecfdf5;
         color: #065f46;
@@ -76,6 +81,20 @@ def show_error(exc: Exception) -> None:
         st.error("폴더나 파일을 찾을 수 없습니다. 경로를 확인하고 다시 스캔하세요.")
     else:
         st.error("폴더에 접근할 수 없습니다. 경로, 파일 사용 여부와 권한을 확인하세요.")
+
+
+def show_readable_rows(rows: list[dict[str, str]], key: str) -> None:
+    """A paged text alternative to the canvas grid, also for narrow screens."""
+    with st.expander("표 내용을 글로 읽기"):
+        pages = (len(rows) + 19) // 20
+        start = 0
+        if pages > 1:
+            page = st.number_input(
+                f"읽을 쪽 (총 {pages}쪽)", min_value=1, max_value=pages, key=key
+            )
+            start = (page - 1) * 20
+        for row in rows[start : start + 20]:
+            st.markdown(" · ".join(f"{k} {v}" for k, v in row.items() if v))
 
 
 def show_details(plans: list[MovePlan], key: str, *, restoring: bool = False) -> None:
@@ -143,8 +162,20 @@ if plans:
     c.metric(
         "동명 · 이름 변경", f"{sum(p.renamed and not p.duplicate for p in plans)}건"
     )
-    df = pd.DataFrame(plans_to_rows(plans))
+    rows = plans_to_rows(plans)
+    unresolved = sum(p.date_token == NO_DATE and not p.duplicate for p in plans)
+    if unresolved:
+        st.warning(
+            f"이동 예정 중 {unresolved}건은 날짜를 정하지 못해 ‘날짜없음’ 폴더로 갑니다. "
+            "날짜 근거를 확인하세요. 날짜를 고치려면 실행 전에 파일명을 바꾸고 다시 스캔하세요."
+        )
+    st.caption(
+        "날짜 확신도는 표기 형식에 따른 판단입니다. 높음은 한글·구분자 표기나 같은 날짜의 반복, "
+        "보통은 8자리 숫자입니다. 낮음과 판단 불가는 날짜를 정하지 않습니다."
+    )
+    df = pd.DataFrame(rows)
     st.dataframe(df, hide_index=True)
+    show_readable_rows(rows, "preview-page-" + review_id)
     show_details(plans, "details-" + review_id)
     st.download_button(
         "📥 파일명·경로 없는 정리안 CSV",
@@ -152,7 +183,9 @@ if plans:
         file_name="school-folder-butler-preview.csv",
         mime="text/csv",
     )
-    st.caption("CSV에는 분류, 날짜와 분류 근거가 포함됩니다. 공유 전에 확인하세요.")
+    st.caption(
+        "CSV에는 분류, 날짜, 확신도와 판단 근거가 포함됩니다. 공유 전에 확인하세요."
+    )
     if count:
         st.warning(
             "실행하면 결과 폴더 안에 파일명과 상대 경로가 담긴 복구 기록이 남습니다. 외부에 공유하지 마세요."
@@ -207,13 +240,17 @@ elif "runs" in st.session_state:
         ):
             items: list[RecoveryItem] = st.session_state["recovery"]
             recovery_id = st.session_state["review_id"]
-            st.dataframe(
-                [
-                    {"번호": i, "분류": item.plan.category, "상태": item.status}
-                    for i, item in enumerate(items, 1)
-                ],
-                hide_index=True,
-            )
+            recovery_rows = [
+                {
+                    "번호": str(i),
+                    "분류": item.plan.category,
+                    "날짜": item.plan.date_token,
+                    "상태": item.status,
+                }
+                for i, item in enumerate(items, 1)
+            ]
+            st.dataframe(recovery_rows, hide_index=True)
+            show_readable_rows(recovery_rows, "recovery-page-" + recovery_id)
             show_details(
                 [item.plan for item in items],
                 "recovery-details-" + recovery_id,
@@ -247,12 +284,16 @@ elif "runs" in st.session_state:
                 except (OSError, ValueError, RuntimeError) as exc:
                     show_error(exc)
 else:
-    st.info("왼쪽에서 폴더 경로를 입력하고 미리보기 또는 이전 작업 찾기를 선택하세요.")
+    st.info(
+        "왼쪽 실행 설정에서 경로를 입력하세요. 작은 화면에서는 왼쪽 위 메뉴를 먼저 여세요."
+    )
 
 st.link_button("GitHub에서 보기", "https://github.com/jh4334/school-folder-butler")
 with st.expander("분류 기준"):
     st.markdown(
         """
+        - 날짜는 1900~2099년의 실제 날짜만 사용합니다. 예) 2026-03-02, 2026.3.2, 20260302, 2026년 3월 2일
+        - 연도를 줄인 표기, 날짜 범위, 서로 다른 날짜나 잘못된 날짜는 ‘날짜없음’으로 분류합니다.
         - 01_가정통신문: 가정통신문, 안내장, 통신문, 학부모
         - 02_공문: 공문, 교육청, 시행, 접수, 발송
         - 03_예산_지출: 예산, 지출, 품의, 정산, 영수증, 구매

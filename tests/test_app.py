@@ -101,3 +101,41 @@ def test_interrupted_move_has_private_actionable_error(tmp_path: Path) -> None:
     assert "복구 기록" in app.error[0].value
     assert str(source) not in app.error[0].value
     assert source.read_bytes() == b"example"
+
+
+def test_preview_explains_missing_dates_without_exposing_filenames(
+    tmp_path: Path,
+) -> None:
+    for name in ("2026년3월2일", "20260229", "2026-03-02_2026-04-01", "자료"):
+        (tmp_path / f"비공개_{name}.txt").write_bytes(name.encode())
+    (tmp_path / "중복.txt").write_bytes("자료".encode())
+    app = open_folder(tmp_path)
+    app.button[0].click().run()
+    assert not app.exception and app.button[2].disabled
+    assert "이동 예정 중 3건" in app.warning[0].value
+    report = app.dataframe[0].value
+    assert set(report["날짜 확신도"]) == {"높음", "낮음", "판단 불가"}
+    assert "2026-03-02" in set(report["날짜"])
+    readable = "\n".join(block.value for block in app.markdown)
+    for label in (
+        "달력에 없는 날짜",
+        "한글 연월일",
+        "서로 다른 날짜가 여러 개",
+        "날짜 표기 없음",
+    ):
+        assert label in readable
+    assert "비공개" not in readable and "비공개" not in report.to_csv()
+    assert len(list(tmp_path.iterdir())) == 5
+
+
+def test_readable_preview_is_paged_and_resets_on_scan(tmp_path: Path) -> None:
+    for index in range(21):
+        (tmp_path / f"가상_{index:02d}.txt").write_bytes(str(index).encode())
+    app = open_folder(tmp_path)
+    app.button[0].click().run()
+    assert app.number_input[0].value == 1
+    app.number_input[0].set_value(2).run()
+    assert any("번호 21 ·" in b.value for b in app.markdown)
+    assert not any("번호 1 ·" in b.value for b in app.markdown)
+    app.button[0].click().run()
+    assert app.number_input[0].value == 1 and app.button[2].disabled
